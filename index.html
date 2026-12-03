@@ -14,6 +14,18 @@ body{margin:0;font:14px/1.35 system-ui,-apple-system,sans-serif;background:#eef2
 #map{height:100%;min-height:260px}
 #map.pick,#map.pick .leaflet-grab{cursor:crosshair}
 h1{font-size:18px;margin:4px 0 6px}
+#overview{position:fixed;inset:4vh 4vw;z-index:2500;background:#fff;border-radius:14px;box-shadow:0 12px 50px #0007;display:flex;flex-direction:column;overflow:hidden}
+#overview[hidden]{display:none!important}
+.ov-head{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid #ddd}
+.ov-tabs{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid #ddd;background:#f7f8f7}
+.ov-tabs button[aria-selected=true]{background:#14532d;color:#fff;border-color:#14532d}
+#ovBody{padding:14px;overflow:auto}
+.ov-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:14px}
+.ov-card{background:#f1f5f1;border-radius:9px;padding:12px}
+.ov-card b{display:block;font-size:23px}
+.ov-order{border:1px solid #ddd;border-left:5px solid #999;border-radius:7px;padding:9px;margin:7px 0}
+.ov-order .row{align-items:center}
+@media(max-width:600px){#overview{inset:1vh 2vw;border-radius:10px}.ov-head{padding:10px}}
 #stats span{display:inline-block;padding:2px 9px;border-radius:12px;color:#fff;margin:2px 4px 2px 0;font-size:12px}
 details{background:#fff;border-radius:8px;margin:8px 0;box-shadow:0 1px 3px #0002}
 summary{padding:10px;font-weight:600;cursor:pointer}
@@ -58,7 +70,7 @@ label.ck{display:inline-flex;gap:6px;align-items:center;font-size:14px;color:#11
 <body>
 <div id="app">
 <aside id="side">
- <h1>🎄 Baum-Lieferungen</h1>
+ <div class="row" style="justify-content:space-between;align-items:center"><h1>🎄 Baum-Lieferungen</h1><button class="p" data-act="overview">📊 Übersicht</button></div>
  <div id="stats"></div>
 
  <details open id="dS"><summary>🏁 Verkaufsstand (Startpunkt)</summary><div class="in">
@@ -107,6 +119,7 @@ label.ck{display:inline-flex;gap:6px;align-items:center;font-size:14px;color:#11
 
  <details id="dD"><summary>💾 Daten</summary><div class="in">
   <div class="row"><button data-act="exp">Export (JSON)</button><button data-act="imp">Import (JSON)</button><input type="file" id="impF" accept=".json,application/json" hidden></div>
+  <div class="row"><button data-act="refreshAddresses">📍 Adressen aktualisieren</button></div>
   <div class="row"><button class="d" data-act="clr">Alle Bestellungen löschen</button></div>
   <p class="mut">Daten liegen nur in diesem Browser (localStorage). Regelmäßig exportieren!</p>
  </div></details>
@@ -115,6 +128,7 @@ label.ck{display:inline-flex;gap:6px;align-items:center;font-size:14px;color:#11
 </div>
 <div id="pick" hidden><span id="pickTxt"></span><button data-act="pcancel">Abbrechen</button></div>
 <div id="toast" hidden></div>
+<section id="overview" hidden role="dialog" aria-modal="true" aria-label="Lieferübersicht"><div class="ov-head"><b>📊 Lieferübersicht</b><button data-act="closeOverview" aria-label="Schließen">✕ Schließen</button></div><nav class="ov-tabs" id="ovTabs"></nav><div id="ovBody"></div></section>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script>if(typeof L==='undefined')document.write('<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"><\/script>')</script>
@@ -291,7 +305,7 @@ function gmaps() { // Google Maps directions URL for the whole tour
   const dest = S.tour.ret ? S.start : st[st.length - 1], wp = S.tour.ret ? st : st.slice(0, -1);
   return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=' + P(S.start) + '&destination=' + P(dest) + (wp.length ? '&waypoints=' + wp.map(P).join('%7C') : '');
 }
-const navUrl = o => 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + (o.lat != null ? P(o) : encodeURIComponent(`${o.street}, ${o.plz} ${o.city}`));
+const navUrl = o => 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + encodeURIComponent(`${o.street}, ${o.plz} ${o.city}, Deutschland`);
 
 // Recalculate route after a short delay (debounced); invalidates running requests
 function schedule() {
@@ -397,12 +411,75 @@ function setPick(p) {
   if (p) $('#pickTxt').textContent = p.t === 's' ? 'Auf die Karte tippen: Verkaufsstand setzen.' : `Auf die Karte tippen: Position für Bestellung #${p.no}.`;
 }
 function afterPos(o) { save(); if (S.tour.ids.includes(o.no)) schedule(); else render(); }
+function normAddr(v) {
+  return String(v || '').toLocaleLowerCase('de-DE')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/straße/g, 'str').replace(/strasse/g, 'str')
+    .replace(/[^a-z0-9]/g, '');
+}
+async function geocodeExactOrder(o) {
+  const q = `${o.street}, ${o.plz} ${o.city}, Deutschland`;
+  const streetInput = normAddr(o.street.replace(/\s+\d+[a-z]?$/i, ''));
+  const houseInput = (o.street.match(/\\d+[a-z]?/i) || [''])[0].toLowerCase();
+  const valid = a => {
+    const road = a.road || a.street || '';
+    const house = String(a.house_number || a.housenumber || '').toLowerCase();
+    const postcode = String(a.postcode || a.postalcode || '');
+    return normAddr(road) === streetInput &&
+      (!houseInput || house === houseInput) &&
+      postcode === o.plz;
+  };
+  const n = await getJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=8&countrycodes=de&q=${encodeURIComponent(q)}`);
+  const hit = Array.isArray(n) && n.find(x => x.address && valid(x.address) && okLL(+x.lat, +x.lon));
+  if (hit) return {lat:+hit.lat, lng:+hit.lon};
+
+  const ph = await getJSON(`https://photon.komoot.io/api/?limit=10&lang=de&q=${encodeURIComponent(q)}`);
+  const features = ph && Array.isArray(ph.features) ? ph.features : [];
+  const match = features.find(f => {
+    const p = f.properties || {};
+    const c = f.geometry && f.geometry.coordinates;
+    return valid(p) && c && okLL(+c[1], +c[0]);
+  });
+  if (match) return {lat:+match.geometry.coordinates[1], lng:+match.geometry.coordinates[0]};
+  return null;
+}
 async function geoOrder(o) {
   try {
-    const p = await geocode(`${o.street}, ${o.plz} ${o.city}, Deutschland`);
-    if (p) { o.lat = p.lat; o.lng = p.lng; afterPos(o); if (map) map.setView([p.lat, p.lng], Math.max(map.getZoom(), 14)); toast(`#${o.no}: Adresse gefunden.`); }
-    else { toast(`#${o.no}: Adresse nicht gefunden. Bitte Position auf der Karte anklicken.`, true); setPick({t:'o', no:o.no}); }
-  } catch (e) { toast(`#${o.no}: ${e.message}. Position per Kartenklick setzen oder später „Neu suchen“.`, true); }
+    const p = await geocodeExactOrder(o);
+    if (p) { o.lat = p.lat; o.lng = p.lng; afterPos(o); if (map) map.setView([p.lat, p.lng], Math.max(map.getZoom(), 16)); toast(`#${o.no}: Straße, Hausnummer und PLZ stimmen überein.`); }
+    else { toast(`#${o.no}: Keine eindeutige Übereinstimmung für Straße, Hausnummer und PLZ. Bitte den Punkt manuell auf der Karte setzen.`, true); setPick({t:'o', no:o.no}); }
+  } catch (e) { toast(`#${o.no}: ${e.message}. Position bitte manuell auf der Karte setzen.`, true); setPick({t:'o', no:o.no}); }
+}
+
+async function refreshAllAddresses() {
+  const btn = document.querySelector('[data-act="refreshAddresses"]');
+  const orders = S.orders.slice();
+  if (!orders.length) return toast('Es gibt keine Bestellungen zum Aktualisieren.', true);
+  if (!confirm(`Adressen für ${orders.length} Bestellungen neu prüfen? Nur exakt passende Treffer überschreiben die bisherigen Kartenpunkte. Nicht gefundene Positionen bleiben unverändert.`)) return;
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Prüfe Adressen …'; }
+  let updated = 0, unchanged = 0, failed = 0;
+  try {
+    for (let i = 0; i < orders.length; i++) {
+      const o = find(orders[i].no);
+      if (!o) continue;
+      try {
+        const p = await geocodeExactOrder(o);
+        if (p) {
+          o.lat = p.lat; o.lng = p.lng; updated++;
+        } else {
+          failed++;
+        }
+      } catch (e) {
+        failed++;
+      }
+      if (btn) btn.textContent = `⏳ Prüfe ${i + 1}/${orders.length} …`;
+    }
+    save();
+    if (S.tour.ids.length) schedule(); else render();
+    toast(`Adressprüfung fertig: ${updated} Positionen aktualisiert, ${failed} nicht eindeutig gefunden. Bestehende Punkte bei Fehlversuchen beibehalten.`);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '📍 Adressen aktualisieren'; }
+  }
 }
 
 /* ========== Orders: form, edit, delete ========== */
@@ -460,13 +537,21 @@ function exportData() {
 async function importData(file) {
   if (!file) return;
   try {
-    const {s, dropped} = normalize(JSON.parse(await file.text()));
-    if (!confirm(`${s.orders.length} Bestellungen importieren${dropped ? ` (${dropped} ungültige übersprungen)` : ''}? Alle aktuellen Daten werden ersetzt.`)) return;
-    if (!s.start) s.start = S.start;
-    S = s; R = {geom:null, dashed:false, km:null, sec:null, msg:'', busy:false};
-    save(); resetForm(); $('#tRet').checked = S.tour.ret; $('#tDrv').value = S.tour.driver;
+    const {s:incoming, dropped} = normalize(JSON.parse(await file.text()));
+    const count = incoming.orders.length;
+    if (!count) { toast('Die JSON-Datei enthält keine gültigen Bestellungen.', true); return; }
+    if (!confirm(`${count} Bestellungen zur vorhandenen Liste hinzufügen${dropped ? ` (${dropped} ungültige übersprungen)` : ''}? Bereits vorhandene Bestellungen bleiben erhalten.`)) return;
+
+    // Importierte Ziele immer an die bestehende Liste anhängen und neue, eindeutige Nummern vergeben.
+    // So werden vorhandene Bestellungen und die aktuelle Tour nicht überschrieben.
+    let nextNo = Math.max(Number(S.next) || 1, ...S.orders.map(o => (Number(o.no) || 0) + 1), 1);
+    const imported = incoming.orders.map(o => ({...o, no: nextNo++}));
+    S.orders.push(...imported);
+    S.next = nextNo;
+
+    save(); resetForm();
     if (S.tour.ids.length) schedule(); else render();
-    toast('Import erfolgreich.');
+    toast(`${imported.length} Bestellungen hinzugefügt. Vorhandene Ziele bleiben erhalten.`);
   } catch (e) { toast('Import fehlgeschlagen: ' + (e instanceof SyntaxError ? 'keine gültige JSON-Datei.' : e.message), true); }
 }
 function clearAll() {
@@ -476,7 +561,7 @@ function clearAll() {
 
 /* ========== Rendering ========== */
 const stOpts = cur => ST.map(k => `<option${k === cur ? ' selected' : ''}>${k}</option>`).join('');
-function render() { renderStats(); renderStart(); renderList(); renderTour(); renderMap(); }
+function render() { renderStats(); renderStart(); renderList(); renderTour(); renderMap(); if (!$('#overview').hidden) renderOverview(); }
 function renderStats() {
   const c = {}; ST.forEach(k => { c[k] = 0; }); let open = 0;
   S.orders.forEach(o => { c[o.status]++; if (o.status !== 'Ausgeliefert') open += o.trees; });
@@ -542,6 +627,30 @@ function renderMap() {
   if (R.geom && R.geom.length > 1) L.polyline(R.geom, {color:'#1d4ed8', weight:5, opacity:.8, dashArray:R.dashed ? '8 10' : null}).addTo(gR);
 }
 
+/* ========== Lieferübersicht mit Reitern ========== */
+let overviewTab = 'all';
+const OV_TABS = [
+  ['all','Alle'], ['Vor Ort','Vor Ort'], ['In Auslieferung','In Auslieferung'],
+  ['Ausgeliefert','Geliefert'], ['Problem','Problem'], ['stats','Statistik']
+];
+function openOverview() { $('#overview').hidden = false; renderOverview(); }
+function closeOverview() { $('#overview').hidden = true; }
+function renderOverview() {
+  const counts = Object.fromEntries(ST.map(k => [k, S.orders.filter(o => o.status === k).length]));
+  const trees = S.orders.reduce((n,o) => n + o.trees, 0);
+  $('#ovTabs').innerHTML = OV_TABS.map(([key,label]) => `<button data-ovtab="${key}" aria-selected="${overviewTab===key}">${label}${key==='all' ? ` (${S.orders.length})` : ST.includes(key) ? ` (${counts[key]})` : ''}</button>`).join('');
+  if (overviewTab === 'stats') {
+    const delivered = S.orders.filter(o => o.status === 'Ausgeliefert');
+    const deliveredTrees = delivered.reduce((n,o) => n + o.trees, 0);
+    const openTrees = S.orders.filter(o => o.status !== 'Ausgeliefert').reduce((n,o) => n + o.trees, 0);
+    const days = ['Sa','So'].map(d => ({d, orders:S.orders.filter(o=>o.day===d), trees:S.orders.filter(o=>o.day===d).reduce((n,o)=>n+o.trees,0)}));
+    $('#ovBody').innerHTML = `<div class="ov-grid"><div class="ov-card">Bestellungen<b>${S.orders.length}</b></div><div class="ov-card">Bäume gesamt<b>${trees}</b></div><div class="ov-card">Geliefert<b>${delivered.length}</b></div><div class="ov-card">Bäume geliefert<b>${deliveredTrees}</b></div><div class="ov-card">Noch offen<b>${openTrees}</b></div><div class="ov-card">Probleme<b>${counts['Problem']}</b></div></div><h3>Aufteilung nach Liefertag</h3>${days.map(x=>`<div class="ov-order"><b>${x.d==='Sa'?'Samstag':'Sonntag'}</b><div>${x.orders.length} Bestellungen · ${x.trees} Bäume</div></div>`).join('')}`;
+    return;
+  }
+  const list = S.orders.filter(o => overviewTab==='all' || o.status===overviewTab).sort((a,b)=>a.no-b.no);
+  $('#ovBody').innerHTML = `<div class="mut">${list.length} Bestellungen · ${list.reduce((n,o)=>n+o.trees,0)} Bäume in dieser Ansicht</div>` + (list.length ? list.map(o=>`<article class="ov-order" style="border-left-color:${COL[o.status]}"><div><b>#${o.no} · ${esc(o.name)}</b> <span class="mut">${o.status}</span></div><div>${esc(o.street)}, ${esc(o.plz)} ${esc(o.city)}</div><div class="mut">🌲 ${o.trees} Bäume · ${o.day==='Sa'?'Samstag':'Sonntag'}${o.time?' · '+esc(o.time):''}${o.driver?' · 🚚 '+esc(o.driver):''}${o.doneAt?' · ✔ '+esc(fmtDT(o.doneAt)):''}</div><div class="row"><select aria-label="Status für Bestellung ${o.no}" data-chg="status" data-no="${o.no}">${stOpts(o.status)}</select><button class="s" data-act="edit" data-no="${o.no}">✎ Bearbeiten</button><button class="s" data-act="show" data-no="${o.no}" ${o.lat==null?'disabled':''}>🗺 Karte</button></div></article>`).join('') : '<p class="mut">In diesem Reiter gibt es noch keine Bestellungen.</p>');
+}
+
 /* ========== Events (delegated; capture phase because Leaflet stops click bubbling in popups) ========== */
 const ACT = {
   sGeo:startGeo, sPick:() => setPick({t:'s'}), pcancel:() => setPick(null), cancel:resetForm,
@@ -551,10 +660,11 @@ const ACT = {
   tClear:() => { S.tour.ids = []; save(); schedule(); },
   up:no => move(no, -1), down:no => move(no, 1), rm:no => tourToggle(no, false), done:no => setStatus(no, 'Ausgeliefert'),
   ptour:no => tourToggle(no, !S.tour.ids.includes(no)),
-  exp:exportData, imp:() => $('#impF').click(), clr:clearAll
+  exp:exportData, imp:() => $('#impF').click(), clr:clearAll, refreshAddresses:refreshAllAddresses, overview:openOverview, closeOverview:closeOverview
 };
 const CHG = {status:(no, el) => setStatus(no, el.value), tour:(no, el) => tourToggle(no, el.checked)};
 document.addEventListener('click', e => {
+  const tab = e.target.closest && e.target.closest('[data-ovtab]'); if (tab) { overviewTab = tab.dataset.ovtab; renderOverview(); return; }
   const b = e.target.closest && e.target.closest('[data-act]'); if (!b || !ACT[b.dataset.act]) return;
   try { ACT[b.dataset.act](Number(b.dataset.no), b); } catch (err) { console.error(err); toast('Unerwarteter Fehler: ' + err.message, true); }
 }, true);
