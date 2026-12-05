@@ -116,6 +116,7 @@ label.ck{display:inline-flex;gap:6px;align-items:center;font-size:14px;color:#11
    <select id="qDay"><option value="">Beide Tage</option><option value="Sa">Samstag</option><option value="So">Sonntag</option></select>
   </div>
   <input id="qTxt" type="search" placeholder="Suche: Name, Adresse, Fahrer, Nr.">
+  <p class="mut" style="margin:4px 0 0">Der Filter gilt auch für die Karte.</p>
   <div id="list"></div>
  </div></details>
 
@@ -505,7 +506,7 @@ async function refreshAllAddresses() {
 function resetForm() {
   editId = null;
   ['#fName', '#fPhone', '#fStreet', '#fTime', '#fNote'].forEach(s => { $(s).value = ''; });
-  $('#fTrees').value = 1; $('#fPlz').value = S.last.plz; $('#fCity').value = S.last.city; $('#fCountry').value = S.last.country || 'DE'; $('#fMsg').textContent = '';
+  $('#fTrees').value = 1; $('#fPlz').value = ''; $('#fCity').value = ''; $('#fCountry').value = 'DE'; $('#fMsg').textContent = '';
   $('#fTitle').textContent = '➕ Neue Bestellung'; $('#fOk').textContent = 'Speichern'; $('#fCancel').hidden = true;
 }
 function submitOrder(e) {
@@ -643,7 +644,7 @@ function renderMap() {
   gM.clearLayers(); gS.clearLayers(); gR.clearLayers(); MK = {};
   if (S.start) L.marker([S.start.lat, S.start.lng], {icon:L.divIcon({className:'', html:'<div class="mk st">🏁</div>', iconSize:[32, 32], iconAnchor:[16, 16]}), zIndexOffset:1000})
     .bindPopup(`<b>Verkaufsstand</b><br>${esc(S.start.label)}`).addTo(gS);
-  S.orders.forEach(o => { if (o.lat != null) MK[o.no] = L.marker([o.lat, o.lng], {icon:icon(o)}).bindPopup(popup(o)).addTo(gM); });
+  filtered().forEach(o => { if (o.lat != null) MK[o.no] = L.marker([o.lat, o.lng], {icon:icon(o)}).bindPopup(popup(o)).addTo(gM); });
   if (R.geom && R.geom.length > 1) L.polyline(R.geom, {color:'#1d4ed8', weight:5, opacity:.8, dashArray:R.dashed ? '8 10' : null}).addTo(gR);
 }
 
@@ -694,8 +695,9 @@ document.addEventListener('change', e => {
 }, true);
 $('#f').addEventListener('submit', submitOrder);
 $('#impF').addEventListener('change', e => { importData(e.target.files[0]); e.target.value = ''; });
-['#qSt', '#qDay'].forEach(s => $(s).addEventListener('change', renderList));
-$('#qTxt').addEventListener('input', renderList);
+const renderFilter = () => { renderList(); renderMap(); };
+['#qSt', '#qDay'].forEach(s => $(s).addEventListener('change', renderFilter));
+$('#qTxt').addEventListener('input', renderFilter);
 $('#tDrv').addEventListener('input', e => { S.tour.driver = e.target.value; save(); });
 $('#tRet').addEventListener('change', e => { S.tour.ret = e.target.checked; save(); if (S.tour.ids.length) schedule(); else render(); });
 $('#fPlz').addEventListener('input', e => { const l = e.target.value.trim().length; if (l === 4) $('#fCountry').value = 'BE'; else if (l === 5) $('#fCountry').value = 'DE'; });
