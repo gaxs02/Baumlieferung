@@ -88,6 +88,7 @@ label.ck{display:inline-flex;gap:6px;align-items:center;font-size:14px;color:#11
     <label class="w">Straße + Hausnr.*<input id="fStreet" autocomplete="off"></label>
     <label>PLZ*<input id="fPlz" inputmode="numeric" maxlength="5"></label>
     <label>Ort*<input id="fCity"></label>
+    <label class="w">Land<select id="fCountry"><option value="DE">Deutschland</option><option value="BE">Belgien</option></select></label>
     <label>Tag*<select id="fDay"><option value="Sa">Samstag</option><option value="So">Sonntag</option></select></label>
     <label>Wunschzeit<input id="fTime" placeholder="z. B. ab 14 Uhr"></label>
     <label class="w">Notiz<textarea id="fNote" rows="2"></textarea></label>
@@ -101,8 +102,9 @@ label.ck{display:inline-flex;gap:6px;align-items:center;font-size:14px;color:#11
   <div id="tSum"></div>
   <div class="row"><label class="ck"><input type="checkbox" id="tRet" checked> Rückkehr zum Stand</label></div>
   <input id="tDrv" placeholder="Fahrername">
-  <div class="row"><button class="p" data-act="opt">Route optimieren</button><button data-act="tStart">Tour starten</button></div>
-  <div class="row"><button data-act="gm">Google Maps</button><button data-act="share">Teilen</button><button class="d" data-act="tClear">Tour leeren</button></div>
+  <div class="row"><button class="p" data-act="opt">Route optimieren</button><button data-act="tStart">Tour starten</button><button data-act="allOut">🚚 Alle auf „In Auslieferung“</button></div>
+  <div id="gmParts"></div>
+  <div class="row"><button class="d" data-act="tClear">Tour leeren</button></div>
   <div id="tWarn" class="warn" hidden></div>
   <ol id="tList"></ol>
  </div></details>
@@ -152,7 +154,7 @@ function toast(msg, bad) {
 }
 
 /* ========== State, validation, persistence ========== */
-const blank = () => ({start:null, orders:[], next:1, last:{plz:'', city:''}, tour:{ids:[], ret:true, driver:''}});
+const blank = () => ({start:null, orders:[], next:1, last:{plz:'', city:'', country:'DE'}, tour:{ids:[], ret:true, driver:''}});
 const okLL = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a) <= 90 && Math.abs(b) <= 180;
 
 // Validate/sanitize one order; returns null if unusable
@@ -162,7 +164,7 @@ function cleanOrder(o) {
   const no = Number(o.no), tr = Number(o.trees);
   const r = {
     no: Number.isInteger(no) && no > 0 ? no : 0,
-    name: t(o.name), phone: t(o.phone, 50), street: t(o.street), plz: t(o.plz, 5), city: t(o.city),
+    name: t(o.name), phone: t(o.phone, 50), street: t(o.street), plz: t(o.plz, 5), city: t(o.city), country: o.country === 'BE' ? 'BE' : 'DE',
     trees: Number.isInteger(tr) && tr >= 1 && tr <= 50 ? tr : 0,
     day: o.day === 'Sa' || o.day === 'So' ? o.day : '',
     time: t(o.time, 100), note: t(o.note, 1000),
@@ -184,7 +186,7 @@ function normalize(j) {
   s.orders = list;
   s.next = Math.max(max + 1, Number.isInteger(j.next) ? j.next : 0);
   if (j.start && okLL(j.start.lat, j.start.lng)) s.start = {lat:j.start.lat, lng:j.start.lng, label:String(j.start.label || '').slice(0, 200)};
-  if (j.last && typeof j.last === 'object') s.last = {plz:String(j.last.plz || '').slice(0, 5), city:String(j.last.city || '').slice(0, 100)};
+  if (j.last && typeof j.last === 'object') s.last = {plz:String(j.last.plz || '').slice(0, 5), city:String(j.last.city || '').slice(0, 100), country:j.last.country === 'BE' ? 'BE' : 'DE'};
   const t = j.tour && typeof j.tour === 'object' ? j.tour : {};
   const open = new Set(list.filter(o => o.status !== 'Ausgeliefert').map(o => o.no));
   s.tour.ids = Array.isArray(t.ids) ? [...new Set(t.ids)].filter(n => open.has(n)) : [];
@@ -216,13 +218,13 @@ async function getJSON(url, ms = 9000) {
 }
 let lastGeo = 0, geoQ = Promise.resolve();
 // Queue geocoding calls: max 1 request per 1.1 s (Nominatim policy)
-function geocode(q) { const p = geoQ.then(() => doGeo(q)); geoQ = p.catch(() => {}); return p; }
-async function doGeo(q) {
+function geocode(q, cc = 'de') { const p = geoQ.then(() => doGeo(q, cc)); geoQ = p.catch(() => {}); return p; }
+async function doGeo(q, cc) {
   const w = lastGeo + 1100 - Date.now(); if (w > 0) await sleep(w);
   lastGeo = Date.now();
   const enc = encodeURIComponent(q); let failed = 0;
   try {
-    const a = await getJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=de&q=${enc}`);
+    const a = await getJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=${cc}&q=${enc}`);
     if (Array.isArray(a) && a[0] && okLL(+a[0].lat, +a[0].lon)) return {lat:+a[0].lat, lng:+a[0].lon};
   } catch (e) { failed++; }
   try { // fallback: Photon (coordinates are [lon, lat])
@@ -300,12 +302,22 @@ function heuristic(start, list, closed) {
 /* ========== Tour logic ========== */
 const stops = () => S.tour.ids.map(find).filter(o => o && o.lat != null);
 const P = o => o.lat + ',' + o.lng;
-function gmaps() { // Google Maps directions URL for the whole tour
-  const st = stops(); if (!S.start || !st.length) return null;
-  const dest = S.tour.ret ? S.start : st[st.length - 1], wp = S.tour.ret ? st : st.slice(0, -1);
-  return 'https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=' + P(S.start) + '&destination=' + P(dest) + (wp.length ? '&waypoints=' + wp.map(P).join('%7C') : '');
+const CN = {DE:'Deutschland', BE:'Belgien'};
+const cname = o => CN[o.country] || CN.DE;
+const ctry = o => o.country === 'BE' ? ', Belgien' : '';
+const GM_MAX = 10; // Google Maps: höchstens 10 Ziele pro Route
+// Verkaufsstand (Start/Ende) ist bewusst NICHT enthalten: nur Lieferstopps, je 10 pro Route (Route 1 = Stopp 1–10, Route 2 = der Rest)
+function gmapsParts() {
+  const st = stops(), parts = [], base = 'https://www.google.com/maps/dir/?api=1&travelmode=driving';
+  for (let i = 0; i < st.length; i += GM_MAX) {
+    const c = st.slice(i, i + GM_MAX);
+    const url = c.length === 1 ? base + '&destination=' + P(c[0])
+      : base + '&origin=' + P(c[0]) + '&destination=' + P(c[c.length - 1]) + (c.length > 2 ? '&waypoints=' + c.slice(1, -1).map(P).join('%7C') : '');
+    parts.push({url, from: i + 1, to: i + c.length});
+  }
+  return parts;
 }
-const navUrl = o => 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + encodeURIComponent(`${o.street}, ${o.plz} ${o.city}, Deutschland`);
+const navUrl = o => 'https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=' + encodeURIComponent(`${o.street}, ${o.plz} ${o.city}, ${cname(o)}`);
 
 // Recalculate route after a short delay (debounced); invalidates running requests
 function schedule() {
@@ -380,17 +392,24 @@ function tourStart() {
   st.forEach(o => { o.status = 'In Auslieferung'; o.driver = d; o.doneAt = null; });
   S.tour.driver = d; save(); render(); toast(`Tour gestartet: ${st.length} Stopps auf „In Auslieferung“.`);
 }
-function openGm() {
-  const u = gmaps(); if (!u) return toast('Startpunkt und mindestens ein Stopp mit Position nötig.', true);
-  if (S.tour.ids.length - (S.tour.ret ? 0 : 1) > 9) toast('Mehr als 9 Zwischenstopps: Google Maps nimmt evtl. nicht alle an.', true);
-  window.open(u, '_blank', 'noopener');
+function tourAllOut() { // alle Bestellungen der Tour (auch ohne Position) auf „In Auslieferung“, Fahrername optional
+  const list = S.tour.ids.map(find).filter(Boolean), d = $('#tDrv').value.trim();
+  if (!list.length) return toast('Keine Stopps in der Tour.', true);
+  list.forEach(o => { o.status = 'In Auslieferung'; o.doneAt = null; if (d) o.driver = d; });
+  if (d) S.tour.driver = d;
+  save(); render(); toast(`${list.length} Bestellungen (🌲 ${list.reduce((n, o) => n + o.trees, 0)}) auf „In Auslieferung“ gesetzt.`);
 }
-async function share() {
-  const u = gmaps(); if (!u) return toast('Startpunkt und mindestens ein Stopp mit Position nötig.', true);
+function openGm(i) {
+  const p = gmapsParts()[i]; if (!p) return toast('Mindestens ein Stopp mit Position nötig.', true);
+  window.open(p.url, '_blank', 'noopener');
+}
+async function share(i) {
+  const ps = gmapsParts(), p = ps[i]; if (!p) return toast('Mindestens ein Stopp mit Position nötig.', true);
+  const title = 'Lieferroute' + (ps.length > 1 ? ' ' + (i + 1) : '');
   try {
-    if (navigator.share) { await navigator.share({title:'Lieferroute', text:'Lieferroute Weihnachtsbäume', url:u}); return; }
-    await navigator.clipboard.writeText(u); toast('Link in die Zwischenablage kopiert.');
-  } catch (e) { if (e && e.name === 'AbortError') return; prompt('Link zum Kopieren:', u); }
+    if (navigator.share) { await navigator.share({title, text:title + ' Weihnachtsbäume', url:p.url}); return; }
+    await navigator.clipboard.writeText(p.url); toast('Link in die Zwischenablage kopiert.');
+  } catch (e) { if (e && e.name === 'AbortError') return; prompt('Link zum Kopieren:', p.url); }
 }
 
 /* ========== Start point & positions ========== */
@@ -401,7 +420,7 @@ function setStart(lat, lng, label) {
 async function startGeo() {
   const q = $('#sAddr').value.trim(); if (!q) return toast('Bitte eine Adresse eingeben.', true);
   try {
-    const p = await geocode(q + ', Deutschland');
+    const be = /belgi/i.test(q), p = await geocode(be ? q : q + ', Deutschland', be ? 'be' : 'de');
     if (!p) return toast('Adresse nicht gefunden: bitte „Auf Karte klicken“ nutzen.', true);
     setStart(p.lat, p.lng, q);
   } catch (e) { toast(e.message + ' – bitte „Auf Karte klicken“ nutzen.', true); }
@@ -418,7 +437,7 @@ function normAddr(v) {
     .replace(/[^a-z0-9]/g, '');
 }
 async function geocodeExactOrder(o) {
-  const q = `${o.street}, ${o.plz} ${o.city}, Deutschland`;
+  const q = `${o.street}, ${o.plz} ${o.city}, ${cname(o)}`, cc = o.country === 'BE' ? 'be' : 'de';
   const streetInput = normAddr(o.street.replace(/\s+\d+[a-z]?$/i, ''));
   const houseInput = (o.street.match(/\\d+[a-z]?/i) || [''])[0].toLowerCase();
   const valid = a => {
@@ -429,7 +448,7 @@ async function geocodeExactOrder(o) {
       (!houseInput || house === houseInput) &&
       postcode === o.plz;
   };
-  const n = await getJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=8&countrycodes=de&q=${encodeURIComponent(q)}`);
+  const n = await getJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=8&countrycodes=${cc}&q=${encodeURIComponent(q)}`);
   const hit = Array.isArray(n) && n.find(x => x.address && valid(x.address) && okLL(+x.lat, +x.lon));
   if (hit) return {lat:+hit.lat, lng:+hit.lon};
 
@@ -486,27 +505,27 @@ async function refreshAllAddresses() {
 function resetForm() {
   editId = null;
   ['#fName', '#fPhone', '#fStreet', '#fTime', '#fNote'].forEach(s => { $(s).value = ''; });
-  $('#fTrees').value = 1; $('#fPlz').value = S.last.plz; $('#fCity').value = S.last.city; $('#fMsg').textContent = '';
+  $('#fTrees').value = 1; $('#fPlz').value = S.last.plz; $('#fCity').value = S.last.city; $('#fCountry').value = S.last.country || 'DE'; $('#fMsg').textContent = '';
   $('#fTitle').textContent = '➕ Neue Bestellung'; $('#fOk').textContent = 'Speichern'; $('#fCancel').hidden = true;
 }
 function submitOrder(e) {
   e.preventDefault();
-  const v = {name:$('#fName').value.trim(), phone:$('#fPhone').value.trim(), street:$('#fStreet').value.trim(), plz:$('#fPlz').value.trim(),
+  const v = {name:$('#fName').value.trim(), phone:$('#fPhone').value.trim(), street:$('#fStreet').value.trim(), plz:$('#fPlz').value.trim(), country:$('#fCountry').value,
     city:$('#fCity').value.trim(), trees:Number($('#fTrees').value), day:$('#fDay').value, time:$('#fTime').value.trim(), note:$('#fNote').value.trim()};
   const m = [];
   if (!v.name) m.push('Name');
   if (!v.street || !/\d/.test(v.street)) m.push('Straße + Hausnummer');
-  if (!/^\d{5}$/.test(v.plz)) m.push('PLZ (5 Ziffern)');
+  if (!(v.country === 'BE' ? /^\d{4}$/ : /^\d{5}$/).test(v.plz)) m.push(v.country === 'BE' ? 'PLZ (Belgien: 4 Ziffern)' : 'PLZ (5 Ziffern)');
   if (!v.city) m.push('Ort');
   if (!Number.isInteger(v.trees) || v.trees < 1 || v.trees > 50) m.push('Anzahl Bäume (1–50)');
   if (m.length) { $('#fMsg').textContent = 'Bitte prüfen: ' + m.join(', '); return; }
   let o;
   if (editId) {
     o = find(editId); if (!o) return resetForm();
-    const ch = o.street !== v.street || o.plz !== v.plz || o.city !== v.city;
+    const ch = o.street !== v.street || o.plz !== v.plz || o.city !== v.city || (o.country || 'DE') !== v.country;
     Object.assign(o, v); if (ch) { o.lat = null; o.lng = null; }
   } else { o = {no:S.next++, ...v, status:'Vor Ort', driver:'', doneAt:null, lat:null, lng:null}; S.orders.push(o); }
-  S.last = {plz:v.plz, city:v.city};
+  S.last = {plz:v.plz, city:v.city, country:v.country};
   const need = o.lat == null, wasEdit = !!editId;
   resetForm(); afterPos(o);
   toast(`Bestellung #${o.no} ${wasEdit ? 'aktualisiert' : 'gespeichert'}.`);
@@ -516,7 +535,7 @@ function edit(no) {
   const o = find(no); if (!o) return;
   editId = no;
   $('#fName').value = o.name; $('#fPhone').value = o.phone; $('#fTrees').value = o.trees; $('#fStreet').value = o.street;
-  $('#fPlz').value = o.plz; $('#fCity').value = o.city; $('#fDay').value = o.day; $('#fTime').value = o.time; $('#fNote').value = o.note;
+  $('#fPlz').value = o.plz; $('#fCity').value = o.city; $('#fCountry').value = o.country || 'DE'; $('#fDay').value = o.day; $('#fTime').value = o.time; $('#fNote').value = o.note;
   $('#fTitle').textContent = `✎ Bestellung #${no} bearbeiten`; $('#fOk').textContent = 'Änderungen speichern'; $('#fCancel').hidden = false;
   $('#dF').open = true; $('#dF').scrollIntoView({behavior:'smooth'});
 }
@@ -573,7 +592,7 @@ function renderStart() {
 function filtered() {
   const q = $('#qSt').value, d = $('#qDay').value, t = $('#qTxt').value.trim().toLowerCase().replace(/^#/, '');
   return S.orders.filter(o => (q === 'open' ? o.status !== 'Ausgeliefert' : q === 'all' || o.status === q) && (!d || o.day === d) &&
-    (!t || [o.no, o.name, o.street, o.plz, o.city, o.driver].join(' ').toLowerCase().includes(t)))
+    (!t || [o.no, o.name, o.street, o.plz, o.city, ctry(o), o.driver].join(' ').toLowerCase().includes(t)))
     .sort((a, b) => ST.indexOf(a.status) - ST.indexOf(b.status) || a.no - b.no);
 }
 function renderList() {
@@ -583,7 +602,7 @@ function renderList() {
     return `<div class="it" style="border-left:5px solid ${COL[o.status]}">
 <div class="top"><label class="ck"><input type="checkbox" data-chg="tour" data-no="${o.no}"${inT ? ' checked' : ''}${has && o.status !== 'Ausgeliefert' ? '' : ' disabled'}> <b>#${o.no} ${esc(o.name)}</b></label>
 <select data-chg="status" data-no="${o.no}">${stOpts(o.status)}</select></div>
-<div>${esc(o.street)}, ${esc(o.plz)} ${esc(o.city)}</div>
+<div>${esc(o.street)}, ${esc(o.plz)} ${esc(o.city)}${ctry(o)}</div>
 <div class="mut">🌲 ${o.trees} · ${o.day}${o.time ? ' · ' + esc(o.time) : ''}${o.phone ? ` · <a href="tel:${esc(o.phone.replace(/[^\d+]/g, ''))}">${esc(o.phone)}</a>` : ''}${o.driver ? ' · 🚚 ' + esc(o.driver) : ''}${o.doneAt ? ' · ✔ ' + esc(fmtDT(o.doneAt)) : ''}</div>
 ${o.note ? `<div class="mut">📝 ${esc(o.note)}</div>` : ''}
 ${has ? '' : '<div class="err">⚠ Keine Position: bitte setzen.</div>'}
@@ -598,11 +617,12 @@ function renderTour() {
   $('#tSum').innerHTML = `<b>${n}</b> Stopps · 🌲 <b>${st.reduce((a, o) => a + o.trees, 0)}</b>` +
     (R.km != null ? ` · ${R.dashed ? '≈ ' : ''}<b>${R.km.toFixed(1)} km</b> · ${R.dashed ? '≈ ' : ''}<b>${fmtDur(R.sec)}</b>` : '') +
     (R.busy ? ' · ⏳ berechne …' : '') + (R.msg ? `<div class="warn">${esc(R.msg)}</div>` : '');
-  const wp = S.tour.ret ? n : n - 1;
-  $('#tWarn').hidden = wp <= 9; $('#tWarn').textContent = `⚠ ${wp} Zwischenstopps: Google Maps erlaubt höchstens 9. Bitte die Tour aufteilen.`;
+  const parts = gmapsParts();
+  $('#gmParts').innerHTML = parts.map((p, i) => `<div class="row" style="align-items:center"><b>${parts.length > 1 ? 'Route ' + (i + 1) : 'Route'}</b> <span class="mut">Stopp ${p.from}–${p.to}</span><button class="s" data-act="gmPart" data-i="${i}">🗺 Google Maps</button><button class="s" data-act="gmShare" data-i="${i}">Teilen</button></div>`).join('');
+  $('#tWarn').hidden = parts.length < 2; $('#tWarn').textContent = `ℹ Google Maps erlaubt höchstens ${GM_MAX} Ziele pro Route: Die Tour ist in ${parts.length} Routen aufgeteilt (ohne Verkaufsstand als Start/Ende).`;
   $('#tList').innerHTML = S.tour.ids.map((no, i) => {
     const o = find(no); if (!o) return '';
-    return `<li><b>${esc(o.name)}</b> ${o.lat == null ? '<span class="err">⚠ keine Position</span> ' : ''}<span class="mut">🌲 ${o.trees}${o.time ? ' · ' + esc(o.time) : ''}</span><br>${esc(o.street)}, ${esc(o.city)}
+    return `<li><b>${esc(o.name)}</b> ${o.lat == null ? '<span class="err">⚠ keine Position</span> ' : ''}<span class="mut">🌲 ${o.trees}${o.time ? ' · ' + esc(o.time) : ''}</span><br>${esc(o.street)}, ${esc(o.city)}${ctry(o)}
 <div class="row"><button class="s" data-act="up" data-no="${no}"${i ? '' : ' disabled'}>▲</button><button class="s" data-act="down" data-no="${no}"${i < n - 1 ? '' : ' disabled'}>▼</button>
 <a class="s" href="${esc(navUrl(o))}" target="_blank" rel="noopener">🧭 Navi</a><button class="s p" data-act="done" data-no="${no}">✔ Geliefert</button><button class="s d" data-act="rm" data-no="${no}">✖</button></div></li>`;
   }).join('');
@@ -613,7 +633,7 @@ function icon(o) {
 }
 function popup(o) {
   const inT = S.tour.ids.includes(o.no);
-  return `<b>#${o.no} ${esc(o.name)}</b><br>${esc(o.street)}<br>${esc(o.plz)} ${esc(o.city)}<br>🌲 ${o.trees} · ${o.day}${o.time ? ' · ' + esc(o.time) : ''}${o.note ? '<br>📝 ' + esc(o.note) : ''}
+  return `<b>#${o.no} ${esc(o.name)}</b><br>${esc(o.street)}<br>${esc(o.plz)} ${esc(o.city)}${ctry(o)}<br>🌲 ${o.trees} · ${o.day}${o.time ? ' · ' + esc(o.time) : ''}${o.note ? '<br>📝 ' + esc(o.note) : ''}
 <div class="pp"><select data-chg="status" data-no="${o.no}">${stOpts(o.status)}</select>
 ${o.status === 'Ausgeliefert' ? '' : `<button class="s" data-act="ptour" data-no="${o.no}">${inT ? 'Aus Tour entfernen' : 'Zur Tour hinzufügen'}</button>`}
 <a href="${esc(navUrl(o))}" target="_blank" rel="noopener">🧭 Navigation</a></div>`;
@@ -648,7 +668,7 @@ function renderOverview() {
     return;
   }
   const list = S.orders.filter(o => overviewTab==='all' || o.status===overviewTab).sort((a,b)=>a.no-b.no);
-  $('#ovBody').innerHTML = `<div class="mut">${list.length} Bestellungen · ${list.reduce((n,o)=>n+o.trees,0)} Bäume in dieser Ansicht</div>` + (list.length ? list.map(o=>`<article class="ov-order" style="border-left-color:${COL[o.status]}"><div><b>#${o.no} · ${esc(o.name)}</b> <span class="mut">${o.status}</span></div><div>${esc(o.street)}, ${esc(o.plz)} ${esc(o.city)}</div><div class="mut">🌲 ${o.trees} Bäume · ${o.day==='Sa'?'Samstag':'Sonntag'}${o.time?' · '+esc(o.time):''}${o.driver?' · 🚚 '+esc(o.driver):''}${o.doneAt?' · ✔ '+esc(fmtDT(o.doneAt)):''}</div><div class="row"><select aria-label="Status für Bestellung ${o.no}" data-chg="status" data-no="${o.no}">${stOpts(o.status)}</select><button class="s" data-act="edit" data-no="${o.no}">✎ Bearbeiten</button><button class="s" data-act="show" data-no="${o.no}" ${o.lat==null?'disabled':''}>🗺 Karte</button></div></article>`).join('') : '<p class="mut">In diesem Reiter gibt es noch keine Bestellungen.</p>');
+  $('#ovBody').innerHTML = `<div class="mut">${list.length} Bestellungen · ${list.reduce((n,o)=>n+o.trees,0)} Bäume in dieser Ansicht</div>` + (list.length ? list.map(o=>`<article class="ov-order" style="border-left-color:${COL[o.status]}"><div><b>#${o.no} · ${esc(o.name)}</b> <span class="mut">${o.status}</span></div><div>${esc(o.street)}, ${esc(o.plz)} ${esc(o.city)}${ctry(o)}</div><div class="mut">🌲 ${o.trees} Bäume · ${o.day==='Sa'?'Samstag':'Sonntag'}${o.time?' · '+esc(o.time):''}${o.driver?' · 🚚 '+esc(o.driver):''}${o.doneAt?' · ✔ '+esc(fmtDT(o.doneAt)):''}</div><div class="row"><select aria-label="Status für Bestellung ${o.no}" data-chg="status" data-no="${o.no}">${stOpts(o.status)}</select><button class="s" data-act="edit" data-no="${o.no}">✎ Bearbeiten</button><button class="s" data-act="show" data-no="${o.no}" ${o.lat==null?'disabled':''}>🗺 Karte</button></div></article>`).join('') : '<p class="mut">In diesem Reiter gibt es noch keine Bestellungen.</p>');
 }
 
 /* ========== Events (delegated; capture phase because Leaflet stops click bubbling in popups) ========== */
@@ -656,7 +676,7 @@ const ACT = {
   sGeo:startGeo, sPick:() => setPick({t:'s'}), pcancel:() => setPick(null), cancel:resetForm,
   edit, del, pos:no => setPick({t:'o', no}), regeo:no => { const o = find(no); if (o) geoOrder(o); },
   show:no => { const o = find(no); if (map && o && o.lat != null) { map.setView([o.lat, o.lng], Math.max(map.getZoom(), 15)); if (MK[no]) MK[no].openPopup(); } },
-  opt:() => routeTour(true), tStart:tourStart, gm:openGm, share,
+  opt:() => routeTour(true), tStart:tourStart, allOut:tourAllOut, gmPart:(n, b) => openGm(Number(b.dataset.i)), gmShare:(n, b) => share(Number(b.dataset.i)),
   tClear:() => { S.tour.ids = []; save(); schedule(); },
   up:no => move(no, -1), down:no => move(no, 1), rm:no => tourToggle(no, false), done:no => setStatus(no, 'Ausgeliefert'),
   ptour:no => tourToggle(no, !S.tour.ids.includes(no)),
@@ -678,6 +698,7 @@ $('#impF').addEventListener('change', e => { importData(e.target.files[0]); e.ta
 $('#qTxt').addEventListener('input', renderList);
 $('#tDrv').addEventListener('input', e => { S.tour.driver = e.target.value; save(); });
 $('#tRet').addEventListener('change', e => { S.tour.ret = e.target.checked; save(); if (S.tour.ids.length) schedule(); else render(); });
+$('#fPlz').addEventListener('input', e => { const l = e.target.value.trim().length; if (l === 4) $('#fCountry').value = 'BE'; else if (l === 5) $('#fCountry').value = 'DE'; });
 $('#sAddr').addEventListener('keydown', e => { if (e.key === 'Enter') startGeo(); });
 
 /* ========== Init ========== */
